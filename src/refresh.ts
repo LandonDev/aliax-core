@@ -164,7 +164,8 @@ export type AddonRefresh =
  * just refused is never handed back from this vault). A static profile has
  * nothing to renew. A copy another environment owns asks that owner
  * (hooks().askOwner). Otherwise the stored refresh token is POSTed to the
- * grant's token endpoint, form-encoded. After the answer the profile and the
+ * grant's token endpoint, form-encoded; a 400, a 401 or a 200 whose JSON
+ * says `"ok": false` (Slack's refusal) is `refused`. After the answer the profile and the
  * blob are read again: a profile that went meanwhile saves nothing (a clear
  * ran), the new tokens go onto the LATEST blob's oauth section (values saved
  * meanwhile stay), a save never goes backwards over a token saved during
@@ -203,7 +204,9 @@ export function refreshAddon(name: string, opts: { force?: boolean; minValidMs?:
     if (!res) return { ok: false, reason: 'network' }
     if (res.status === 400 || res.status === 401) return { ok: false, reason: 'refused' }
     if (!res.ok) return { ok: false, reason: 'network' }
-    const data = (await res.json().catch(() => null)) as { access_token?: unknown; refresh_token?: unknown; expires_in?: unknown; scope?: unknown } | null
+    const data = (await res.json().catch(() => null)) as { ok?: unknown; access_token?: unknown; refresh_token?: unknown; expires_in?: unknown; scope?: unknown } | null
+    // Slack refuses with HTTP 200 and {"ok": false, "error": "invalid_refresh_token"}.
+    if (data?.ok === false) return { ok: false, reason: 'refused' }
     if (!data || typeof data.access_token !== 'string' || !data.access_token) return { ok: false, reason: 'network' }
     const latestProfile = profileOf('addon', name)
     const latest = storedBlob('addon', name)

@@ -236,7 +236,7 @@ describe('refreshAddon', () => {
     expect(o).not.toHaveProperty('expiresAt')
   })
 
-  it('answers refused on 400/401 and network on anything else, saving nothing', async () => {
+  it('answers refused on 400/401 or a 200 with ok false, and network on anything else, saving nothing', async () => {
     let status = 400
     const fetch = tokenServer(() => jsonResponse({ error: 'invalid_grant' }, { status }))
     core({ fetch, environmentId: 'env_box' })
@@ -245,6 +245,14 @@ describe('refreshAddon', () => {
     status = 401
     expect(await refreshAddon('ad_a')).toEqual({ ok: false, reason: 'refused' })
     status = 503
+    expect(await refreshAddon('ad_a')).toEqual({ ok: false, reason: 'network' })
+    // Slack's refusal: HTTP 200 with ok false. A 200 with no token and no ok is unreadable, not refused.
+    const slack = tokenServer(() => jsonResponse({ ok: false, error: 'invalid_refresh_token' }))
+    core({ fetch: slack, environmentId: 'env_box' })
+    ownedHere(grant({ expiresAt: Date.now() - 1 }))
+    expect(await refreshAddon('ad_a')).toEqual({ ok: false, reason: 'refused' })
+    core({ fetch: tokenServer(() => jsonResponse({})), environmentId: 'env_box' })
+    ownedHere(grant({ expiresAt: Date.now() - 1 }))
     expect(await refreshAddon('ad_a')).toEqual({ ok: false, reason: 'network' })
     expect(oauthOf(vault.readSecret(ADDON_SERVICE, 'ad_a')).accessToken).toBe('AT')
     const failing = vi.fn(async () => {
