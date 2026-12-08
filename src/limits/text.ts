@@ -20,10 +20,18 @@
  *          "You're out of credits. Add credits to continue using Codex."
  *          "Quota exceeded. Check your plan and billing details."
  *          rate_limit_exceeded: "… try again in 12s"
+ *  agy     (Antigravity; from its binary's strings, until a live read)
+ *          "You have reached your rolling 5-hour usage limit."
+ *          "5-hour usage limit reached. Select another model…"
+ *          a weekly bucket beside it, per model group (`agy usage --json`
+ *          groups[].buckets[].window '5h' | 'weekly'), so a text that names
+ *          the group ("… limit reached for Gemini Pro") names the group
+ *          QUOTA_EXHAUSTED, capacity 503s (MODEL_CAPACITY_EXHAUSTED, "no
+ *          capacity available") pass
  */
 import type { LimitWindow } from '../gateway/limits'
 
-export type TextProvider = 'claude' | 'codex' | 'muse'
+export type TextProvider = 'claude' | 'codex' | 'muse' | 'antigravity'
 
 export interface TextLimit {
   window: LimitWindow
@@ -53,6 +61,16 @@ const MUSE: Rule[] = [
   [/weekly limit/i, () => 'weekly'],
   [/usage limit|usage_limited|tier limit/i, () => '5h']
 ]
+
+/** agy's limits: a model group's own bucket when the text names the group, else its 5-hour or weekly window. */
+const ANTIGRAVITY: Rule[] = [
+  [/limit (?:reached |hit )?for (?!(?:the )?(?:week|day|month)\b)(?:the )?(?:model group )?["“]?([A-Za-z][\w .-]*?)["”]?(?: model group| models?)?(?:[.,;:!]|$)/i, (m) => ({ model: m[1].trim() })],
+  [/(?:5|five)[- ]?hour (?:usage )?limit/i, () => '5h'],
+  [/weekly (?:usage )?limit|usage limit for (?:the )?week/i, () => 'weekly'],
+  [/quota_exhausted|quota exhausted|usage limit/i, () => '5h']
+]
+
+const ANTIGRAVITY_TRANSIENT = /capacity|\b503\b|unavailable/i
 
 const cap = (s: string): string => s[0].toUpperCase() + s.slice(1).toLowerCase()
 
@@ -95,11 +113,13 @@ export function classifyLimitText(provider: TextProvider, message: string): Text
     const summary = summaryLimit(text)
     if (summary) return { window: summary }
   }
-  for (const [re, window] of provider === 'claude' ? CLAUDE : provider === 'muse' ? MUSE : CODEX) {
+  const rules = provider === 'claude' ? CLAUDE : provider === 'muse' ? MUSE : provider === 'antigravity' ? ANTIGRAVITY : CODEX
+  for (const [re, window] of rules) {
     const m = text.match(re)
     if (m) return { window: window(m) }
   }
   if (TRANSIENT.some((re) => re.test(text))) return { window: 'transient' }
+  if (provider === 'antigravity' && ANTIGRAVITY_TRANSIENT.test(text)) return { window: 'transient' }
   // A bare API rate_limit_error names no window: the per-minute limiter, which passes.
   if (apiError && /rate_limit_error/i.test(text)) return { window: 'transient' }
   return null

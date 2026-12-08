@@ -21,7 +21,7 @@ import { dirname, join } from 'node:path'
 import { config, dataDir, hooks, type KeyWrap, type SaveOrigin, type SecretsMode } from './config'
 import { writeAtomic } from './fs'
 import { randomAccountColor } from './shared/colors'
-import type { ServiceId } from './shared/types'
+import type { ServiceId, UsageWindow } from './shared/types'
 
 export interface StoredProfile {
   name: string
@@ -47,6 +47,16 @@ export interface StoredProfile {
   syncedAt?: number
   /** This host handed the grant to `owner` and has not yet told it so (sync.ts confirmHandoff / clearReleased). */
   releasedAt?: number
+  /**
+   * A runtime-owned account (holdsNoSecret): the environment it is signed in
+   * on, temp-code's `env_…` id. Only that host can run it; a router picks a
+   * row only when this is the thread's host.
+   */
+  host?: string
+  /** A runtime-owned account's plan, as its CLI names it. */
+  tier?: string
+  /** A runtime-owned account's last quota read, made on its own host. */
+  quota?: { at: number; windows: UsageWindow[] }
 }
 
 type Meta = Partial<Record<ServiceId, StoredProfile[]>>
@@ -674,7 +684,26 @@ function decrypt(blob: Buffer): string {
 }
 
 /** Seal one profile's credentials. `origin` says whether this machine made the change (see SaveOrigin). */
+/**
+ * Services whose CLI keeps its own sign-in on the host that signed in
+ * (Antigravity: Google's binary holds the token). The vault holds no secret
+ * for them, ever: no save, no read, no transfer. A row only names and places
+ * the account.
+ */
+const NO_SECRET: ReadonlySet<ServiceId> = new Set<ServiceId>(['antigravity'])
+
+export const holdsNoSecret = (serviceId: ServiceId): boolean => NO_SECRET.has(serviceId)
+
+/** What any secret path throws for a service that holds none, so a caller cannot add one by mistake. */
+export class NoSecretError extends Error {
+  constructor(serviceId: ServiceId, what: string) {
+    super(`${serviceId} holds no secret here: ${what} refused`)
+    this.name = 'NoSecretError'
+  }
+}
+
 export function saveSecret(serviceId: ServiceId, name: string, blob: string, origin: SaveOrigin = 'local'): void {
+  if (holdsNoSecret(serviceId)) throw new NoSecretError(serviceId, 'saving a secret')
   underVault(() => writeAtomic(`${fileStem(serviceId, name)}.bin`, encrypt(blob)))
   hooks().onSecretSaved?.(serviceId, name, origin)
 }
@@ -704,6 +733,7 @@ function decryptWithPastKey(buf: Buffer): string | null {
 }
 
 export function readSecret(serviceId: ServiceId, name: string): string | null {
+  if (holdsNoSecret(serviceId)) return null
   return underVault(() => readSecretLocked(serviceId, name))
 }
 

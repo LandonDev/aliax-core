@@ -141,6 +141,7 @@ export async function recaptureLive(a: Adapter): Promise<void> {
  * email until its CLI credentials arrive and upgrade the id.
  */
 export function saveCaptured(serviceId: ServiceId, captured: Captured): string | null {
+  if (vault.holdsNoSecret(serviceId)) throw new vault.NoSecretError(serviceId, 'saving a captured sign-in')
   const existing = vault.profiles(serviceId)
   const match =
     existing.find((p) => p.accountId === captured.accountId) ??
@@ -419,6 +420,7 @@ export async function listServices(): Promise<ServiceView[]> {
 }
 
 export async function capture(serviceId: ServiceId): Promise<ActionResult> {
+  if (vault.holdsNoSecret(serviceId)) return { ok: false, error: new vault.NoSecretError(serviceId, 'capturing the sign-in').message }
   return captureAll(adapter(serviceId))
 }
 
@@ -443,6 +445,8 @@ async function verifySwitch(
 }
 
 export async function activate(serviceId: ServiceId, name: string): Promise<ActionResult> {
+  // Its CLI is started with the account's own folder; there is nothing to write.
+  if (vault.holdsNoSecret(serviceId)) return { ok: false, error: new vault.NoSecretError(serviceId, 'switching by writing a sign-in').message }
   const a = adapter(serviceId)
   const profile = vault.profiles(serviceId).find((p) => p.name === name)
   if (!profile) return { ok: false, error: 'unknown profile' }
@@ -601,6 +605,7 @@ async function forwardedUsage(serviceId: ServiceId): Promise<UsageReport[] | nul
 }
 
 export async function usage(serviceId: ServiceId, force = false): Promise<UsageReport[]> {
+  if (vault.holdsNoSecret(serviceId)) return vault.profiles(serviceId).map(quotaReport)
   if (force && role() === 'standby') {
     const forwarded = await forwardedUsage(serviceId)
     if (forwarded) return forwarded
@@ -620,6 +625,10 @@ export async function usage(serviceId: ServiceId, force = false): Promise<UsageR
   return reports
 }
 
+/** A runtime-owned row's report: the quota its own host last read, never a poll from here. */
+const quotaReport = (p: vault.StoredProfile): UsageReport =>
+  p.quota ? { profileName: p.name, windows: p.quota.windows } : { profileName: p.name, windows: [], note: 'no quota read yet' }
+
 /** State one `usage()` sweep shares across its profiles. */
 interface Sweep {
   /** Set by the first 429 with a retry-after; later profiles skip the network until it. */
@@ -638,6 +647,7 @@ export async function usageOf(serviceId: ServiceId, name: string, force = false)
   }
   const p = vault.profiles(serviceId).find((x) => x.name === name)
   if (!p) return null
+  if (vault.holdsNoSecret(serviceId)) return quotaReport(p)
   const a = adapter(serviceId)
   return pollProfile(a, p, await activeProfileName(a), force)
 }

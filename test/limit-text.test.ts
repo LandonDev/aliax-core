@@ -125,3 +125,25 @@ describe('classifyLimitText: Muse', () => {
     expect(classifyLimitText('muse', 'too many requests')).toEqual({ window: 'transient' })
   })
 })
+
+describe('classifyLimitText: Antigravity', () => {
+  it("names agy's 5-hour and weekly windows", () => {
+    expect(classifyLimitText('antigravity', 'You have reached your rolling 5-hour usage limit.')).toEqual({ window: '5h' })
+    expect(classifyLimitText('antigravity', '5-hour usage limit reached. Select another model to continue.')).toEqual({ window: '5h' })
+    expect(classifyLimitText('antigravity', 'Weekly usage limit reached. Resets in 3 days.')).toEqual({ window: 'weekly' })
+    expect(classifyLimitText('antigravity', 'You have hit your usage limit for the week')).toEqual({ window: 'weekly' })
+    expect(classifyLimitText('antigravity', 'QUOTA_EXHAUSTED: Resets in 4m42s')).toEqual({ window: '5h' })
+  })
+
+  it('names the model group when the text does', () => {
+    expect(classifyLimitText('antigravity', '5-hour usage limit reached for Gemini Pro. Select another model.')).toEqual({ window: { model: 'Gemini Pro' } })
+    expect(classifyLimitText('antigravity', 'Weekly limit reached for the "Claude" model group.')).toEqual({ window: { model: 'Claude' } })
+  })
+
+  it('reads a capacity 503 as passing, and other text as no limit', () => {
+    expect(classifyLimitText('antigravity', '503 MODEL_CAPACITY_EXHAUSTED: no capacity available for this model')).toEqual({ window: 'transient' })
+    expect(classifyLimitText('antigravity', 'The service is temporarily unavailable')).toEqual({ window: 'transient' })
+    expect(classifyLimitText('antigravity', 'Authentication required')).toBeNull()
+    expect(classifyLimitText('antigravity', 'Here is the refactor you asked for.')).toBeNull()
+  })
+})

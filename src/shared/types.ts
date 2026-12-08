@@ -1,4 +1,4 @@
-export type ServiceId = 'claude-code' | 'codex' | 'cursor' | 'meta' | 'muse-code' | 'addon'
+export type ServiceId = 'claude-code' | 'codex' | 'cursor' | 'meta' | 'muse-code' | 'addon' | 'antigravity'
 
 export interface ProfileView {
   name: string

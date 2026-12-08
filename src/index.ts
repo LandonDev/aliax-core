@@ -14,6 +14,8 @@ export { museAccountId, museAuthOf, museAuthPath, museConfigDir, museFingerprint
 export type { MuseAuth, MuseMetaCredential } from './adapters/muse'
 export { ADDON_SERVICE, addonGrantOf } from './adapters/addon'
 export type { AddonGrant, AddonGrantOAuth } from './adapters/addon'
+export { ANTIGRAVITY_SERVICE, antigravityAccounts, antigravityRowName, recordAntigravityQuota, saveAntigravityAccount } from './adapters/antigravity'
+export type { AntigravityAccount } from './adapters/antigravity'
 export * from './apps'
 export * from './credentials'
 export * from './keychain'

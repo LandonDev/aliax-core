@@ -3,7 +3,7 @@ import { addonGrantOf } from './adapters/addon'
 import { decodeJwtPayload } from './adapters/types'
 import { environmentId } from './config'
 import { acquire } from './lock'
-import type { ServiceId } from './shared/types'
+import type { ServiceId, UsageWindow } from './shared/types'
 import type { PlainCookie } from './chromium-cookies'
 import * as vault from './vault'
 import type { StoredProfile } from './vault'
@@ -217,6 +217,7 @@ const transferProfile = (p: StoredProfile, owner: string | null): TransferProfil
  * either; a static profile goes as it is, with no owner.
  */
 export function exportAccount(serviceId: ServiceId, name: string, mode: TransferMode, to?: string): Transfer {
+  if (vault.holdsNoSecret(serviceId)) throw new vault.NoSecretError(serviceId, 'exporting an account')
   const p = profileOf(serviceId, name)
   if (!p) throw new Error(`no saved account "${name}"`)
   const stored = vault.readSecret(serviceId, name)
@@ -271,6 +272,8 @@ export type ApplyOutcome =
         | 'unknown-account'
         /** An access copy must name its sender as the owner. */
         | 'not-owner'
+        /** The service holds no secret (vault.holdsNoSecret): only antigravityNotices cross. */
+        | 'no-secret'
     }
 
 function matchProfile(serviceId: ServiceId, incoming: TransferProfile): StoredProfile | undefined {
@@ -301,6 +304,7 @@ function fresher(serviceId: ServiceId, stored: string | null, incoming: string):
  * nobody saved.
  */
 export function applyTransfer(t: Transfer, from: string, policy: ApplyPolicy = 'admin'): ApplyOutcome {
+  if (vault.holdsNoSecret(t.service)) return { ok: false, reason: 'no-secret' }
   const me = environmentId()
   if (!me) return { ok: false, reason: 'no-environment' }
   if (!parse(t.blob)) return { ok: false, reason: 'bad-blob' }
@@ -369,6 +373,7 @@ export function applyTransfer(t: Transfer, from: string, policy: ApplyPolicy = '
  * must then be reconciled by its own copy, never by inventing one).
  */
 export function claimHandoff(serviceId: ServiceId, name: string, from: string): boolean {
+  if (vault.holdsNoSecret(serviceId)) return false
   const me = environmentId()
   const p = profileOf(serviceId, name)
   if (!me || !p || p.static) return false
@@ -386,6 +391,7 @@ export function claimHandoff(serviceId: ServiceId, name: string, from: string): 
  * has been told (releasedAt; clearReleased once it has).
  */
 export function confirmHandoff(serviceId: ServiceId, name: string, owner: string): void {
+  if (vault.holdsNoSecret(serviceId)) return
   const p = profileOf(serviceId, name)
   if (!p) return
   const stored = vault.readSecret(serviceId, name)
@@ -446,6 +452,98 @@ export async function beginHandoff(serviceId: ServiceId, name: string, to: strin
     },
     abort: finish
   }
+}
+
+/**
+ * What another host may know of an Antigravity account: its name and place,
+ * never a grant. agy holds the sign-in on the host that signed in, and a
+ * computer gets no Google grant from another; this is the only thing about
+ * the service that crosses.
+ */
+export interface AntigravityNotice {
+  name: string
+  /** The slot of the account's profile folder on `host`. */
+  accountId: string
+  /** The host it is signed in on: the sender itself, always. */
+  host: string
+  nickname?: string
+  email?: string
+  color?: string
+  tier?: string
+  quota?: { at: number; windows: UsageWindow[] }
+  createdAt: number
+}
+
+/** This host's own Antigravity rows as notices for another host. Empty without an environment id. */
+export function antigravityNotices(): AntigravityNotice[] {
+  const me = environmentId()
+  if (!me) return []
+  return vault
+    .profiles('antigravity')
+    .filter((p) => p.host === me)
+    .map((p) => noticeOf({ ...p, host: me }))
+    .filter((n): n is AntigravityNotice => n !== null)
+}
+
+const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined)
+
+function windowsOf(v: unknown): UsageWindow[] | null {
+  if (!Array.isArray(v)) return null
+  const out: UsageWindow[] = []
+  for (const w of v) {
+    if (!w || typeof w !== 'object' || typeof w.label !== 'string' || typeof w.usedPercent !== 'number') return null
+    const win: UsageWindow = { label: w.label, usedPercent: w.usedPercent }
+    if (typeof w.resetsAt === 'number') win.resetsAt = w.resetsAt
+    if (typeof w.periodMs === 'number') win.periodMs = w.periodMs
+    out.push(win)
+  }
+  return out
+}
+
+/** The notice's named fields alone, copied one by one, so nothing else a sender adds can cross. Null when malformed. */
+function noticeOf(n: unknown): AntigravityNotice | null {
+  if (!n || typeof n !== 'object') return null
+  const r = n as Record<string, unknown>
+  const name = str(r.name)
+  const accountId = str(r.accountId)
+  const host = str(r.host)
+  if (!name || !accountId || !host || typeof r.createdAt !== 'number') return null
+  const out: AntigravityNotice = { name, accountId, host, createdAt: r.createdAt }
+  for (const k of ['nickname', 'email', 'color', 'tier'] as const) {
+    const v = str(r[k])
+    if (v !== undefined) out[k] = v
+  }
+  const q = r.quota as Record<string, unknown> | undefined
+  const windows = q && typeof q === 'object' && typeof q.at === 'number' ? windowsOf(q.windows) : null
+  if (windows) out.quota = { at: q!.at as number, windows }
+  return out
+}
+
+/**
+ * Take `from`'s Antigravity rows. A host speaks only for accounts signed in
+ * on itself: a notice naming another host is dropped, and `from`'s rows here
+ * become exactly what it sent (an account it no longer lists goes). No row of
+ * this host or a third one changes, and no secret is read or written.
+ * Returns how many rows `from` now has here.
+ */
+export function applyAntigravityNotices(from: string, notices: unknown[]): number {
+  const me = environmentId()
+  if (!me || from === me) return 0
+  const theirs = notices
+    .map(noticeOf)
+    .filter((n): n is AntigravityNotice => n !== null && n.host === from)
+  const meta = vault.loadMeta()
+  const kept = (meta.antigravity ?? []).filter((p) => p.host !== from)
+  const taken = new Set(kept.map((p) => p.name))
+  const rows: StoredProfile[] = []
+  for (const n of theirs) {
+    if (taken.has(n.name)) continue
+    taken.add(n.name)
+    rows.push({ ...n, syncedAt: Date.now() })
+  }
+  meta.antigravity = [...kept, ...rows]
+  vault.saveMeta(meta)
+  return rows.length
 }
 
 export function markSynced(serviceId: ServiceId, name: string): void {
