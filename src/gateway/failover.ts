@@ -8,14 +8,20 @@
  */
 import type { ProfileView, ServiceId, UsageReport } from '../shared/types'
 import { SCOPED_CAPS, scopedCapOf, type Limit, type LimitWindow } from './limits'
+import { codexScopedLabels } from '../limits/codexBuckets'
 
 /** The URL segment the gateway routes on → the vault's service id. */
 export const serviceIdOf = (service: string): ServiceId | null =>
   service === 'claude' ? 'claude-code' : service === 'codex' ? 'codex' : null
 
-/** The window labels a model spends, in the report's own vocabulary. */
+/**
+ * The window labels a model spends, in the report's own vocabulary. A Codex
+ * model spends the account's two windows and every window of a bucket of its
+ * own (limits/codexBuckets.ts): a label no report lists is room, so GPT-6.3
+ * Astra sees its bucket and Sol never does.
+ */
 export function tiersFor(serviceId: ServiceId, model: string | null | undefined): string[] {
-  if (serviceId === 'codex') return ['5h', 'week']
+  if (serviceId === 'codex') return ['5h', 'week', ...codexScopedLabels(model)]
   // Pay as you go: no window to spend, only a key that works or does not.
   if (serviceId === 'meta') return []
   // The subscription's two blocks, as `usage/changed` names them (never `week`: that is Codex's).

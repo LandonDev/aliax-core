@@ -9,6 +9,7 @@ import { isRunning, launchApp, quitApp } from '../apps'
 import { cliProcesses, killAndWait, reopenSession, terminalOwns } from '../procs'
 import type { Adapter, Captured, RefreshBlob, UsageResult } from './types'
 import { decodeJwtPayload, retryAfterMs } from './types'
+import { CODEX_GATE, codexBucketKey, codexBucketLabel, noteCodexBucket, windowLabel } from '../limits/codexBuckets'
 
 /** The CLI's own directory, `$CODEX_HOME` else `~/.codex`, read at call time so a test can point it elsewhere. */
 export const codexDir = (): string => process.env.CODEX_HOME || join(homedir(), '.codex')
@@ -30,12 +31,7 @@ function identity(authJson: string): { accountId: string; email?: string } {
   return { accountId, email }
 }
 
-export function windowLabel(minutes: number | undefined): string {
-  if (minutes === undefined) return 'usage'
-  if (minutes === 10080) return 'week'
-  if (minutes <= 600) return `${Math.round(minutes / 60)}h`
-  return `${Math.round(minutes / 1440)}d`
-}
+export { windowLabel }
 
 interface ApiWindow {
   used_percent?: number
@@ -47,11 +43,17 @@ interface ApiRateLimit {
   secondary_window?: ApiWindow | null
 }
 
-function pushApiWindows(windows: UsageWindow[], rl: ApiRateLimit | undefined, labelOverride?: string): void {
+/** A rate limit's two windows; `bucket` is a model bucket's key, absent for the account's own. */
+function pushApiWindows(windows: UsageWindow[], rl: ApiRateLimit | null | undefined, bucket?: { id?: string | null; name?: string | null; model?: string | null }): void {
   for (const w of [rl?.primary_window, rl?.secondary_window]) {
     if (!w || typeof w.used_percent !== 'number') continue
+    const span = windowLabel(w.limit_window_seconds ? w.limit_window_seconds / 60 : undefined)
+    const key = bucket ? noteCodexBucket({ ...bucket, span }) : null
+    // Both windows of a bucket under one span would hide the second from every reader.
+    const label = key ? codexBucketLabel(key, span) : span
+    if (windows.some((x) => x.label === label)) continue
     windows.push({
-      label: labelOverride ?? windowLabel(w.limit_window_seconds ? w.limit_window_seconds / 60 : undefined),
+      label,
       usedPercent: w.used_percent,
       periodMs: w.limit_window_seconds ? w.limit_window_seconds * 1000 : undefined,
       resetsAt: typeof w.reset_at === 'number' ? w.reset_at * 1000 : undefined
@@ -59,7 +61,46 @@ function pushApiWindows(windows: UsageWindow[], rl: ApiRateLimit | undefined, la
   }
 }
 
-/** 401/403 → null (needs auth); other failures throw. Uses Chromium's stack to pass Cloudflare. */
+/** The usage endpoint's answer, as far as it is read. */
+export interface CodexApiUsage {
+  rate_limit?: ApiRateLimit | null
+  /** A model's own bucket (Spark's; GPT-6.3 Astra's if it has one). The id's field name has moved between builds. */
+  additional_rate_limits?: { limit_id?: string | null; metered_feature?: string | null; limit_name?: string | null; normal_model_slug?: string | null; rate_limit?: ApiRateLimit | null }[] | null
+  /** Per model: whether a request would be taken now, and when it will be. Not in any Codex schema; read as found live on 2026-12-11. */
+  model_usage?: Record<string, { available?: boolean; available_at?: string | null; credits_would_enable?: boolean } | null> | null
+  rate_limit_reset_credits?: { available_count?: number } | null
+}
+
+/**
+ * The windows of a usage answer. The account's bucket is `5h` and `week` by
+ * length; a model's own bucket goes under `<key>:<span>` (codexBuckets.ts), so
+ * "GPT-6.2-Astra" and "GPT-6.3-Astra" stay two rows and a bucket's two
+ * windows two labels. A model `model_usage` says is unavailable is a full
+ * `<model>:gate` window until its `available_at`; one it says is available
+ * (or leaves out) gets none, and no window is room.
+ */
+export function codexUsageWindows(data: CodexApiUsage): UsageWindow[] {
+  const windows: UsageWindow[] = []
+  pushApiWindows(windows, data.rate_limit)
+  for (const add of data.additional_rate_limits ?? []) {
+    // A model-specific cap at zero stays in the data, as Claude's do:
+    // whether an untouched cap earns a bar is the views' rule.
+    pushApiWindows(windows, add.rate_limit, { id: add.limit_id ?? add.metered_feature, name: add.limit_name ?? add.limit_id ?? add.metered_feature ?? 'other', model: add.normal_model_slug })
+  }
+  for (const [slug, usage] of Object.entries(data.model_usage ?? {})) {
+    const key = codexBucketKey(slug)
+    if (!key || usage?.available !== false) continue
+    const at = Date.parse(usage.available_at ?? '')
+    windows.push({ label: codexBucketLabel(key, CODEX_GATE), usedPercent: 100, ...(Number.isFinite(at) ? { resetsAt: at } : {}) })
+  }
+  return windows
+}
+
+/**
+ * A 401 → null (the sign-in is refused); so is a 403 the API itself wrote.
+ * A 403 from the edge in front of it (a challenge page) says nothing of the
+ * sign-in and throws with the other failures. Uses Chromium's stack to pass Cloudflare.
+ */
 async function fetchApiUsage(auth: {
   tokens?: { access_token?: string; account_id?: string }
 }): Promise<{ windows: UsageWindow[]; banked?: number } | null> {
@@ -68,28 +109,20 @@ async function fetchApiUsage(auth: {
   const headers: Record<string, string> = { Authorization: `Bearer ${access_token}` }
   if (account_id) headers['chatgpt-account-id'] = account_id
   const res = await fetch('https://chatgpt.com/backend-api/codex/usage', { headers })
-  if (res.status === 401 || res.status === 403) return null
+  if (res.status === 401 || (res.status === 403 && !edgeRefusal(res))) return null
   if (!res.ok) {
     const err = new Error(`${res.status}`) as Error & { retryAfterMs?: number }
     if (res.status === 429) err.retryAfterMs = retryAfterMs(res)
     throw err
   }
-  const data = (await res.json()) as {
-    rate_limit?: ApiRateLimit
-    additional_rate_limits?: { limit_name?: string; rate_limit?: ApiRateLimit }[]
-    rate_limit_reset_credits?: { available_count?: number }
-  }
-  const windows: UsageWindow[] = []
-  pushApiWindows(windows, data.rate_limit)
-  for (const add of data.additional_rate_limits ?? []) {
-    const label = add.limit_name?.split(/[- ]/).pop()?.toLowerCase()
-    // A model-specific cap (Spark) at zero stays in the data, as Claude's do:
-    // whether an untouched cap earns a bar is the views' rule.
-    pushApiWindows(windows, add.rate_limit, label)
-  }
+  const data = (await res.json()) as CodexApiUsage
   const banked = data.rate_limit_reset_credits?.available_count
-  return { windows, banked: typeof banked === 'number' ? banked : undefined }
+  return { windows: codexUsageWindows(data), banked: typeof banked === 'number' ? banked : undefined }
 }
+
+/** A 403 the edge answered, not the API: a challenge header, or a page where the API writes JSON. */
+const edgeRefusal = (res: Response): boolean =>
+  res.headers.get('cf-mitigated') !== null || /text\/html/i.test(res.headers.get('content-type') ?? '')
 
 /**
  * OpenAI stamps the subscription into every id_token under the
@@ -127,6 +160,17 @@ function planFromAuth(authJson: string): PlanInfo | undefined {
     }
   } catch {
     return undefined
+  }
+}
+
+/** The live auth.json when it is this account's and holds another access token than `blob`; null otherwise. */
+function liveBlobPast(blob: string): string | null {
+  try {
+    const live = readFileSync(authPath(), 'utf8')
+    const token = (text: string): unknown => (JSON.parse(text) as { tokens?: { access_token?: unknown } }).tokens?.access_token
+    return identity(live).accountId === identity(blob).accountId && typeof token(live) === 'string' && token(live) !== token(blob) ? live : null
+  } catch {
+    return null
   }
 }
 
@@ -341,18 +385,25 @@ export const codex: Adapter = {
 
       let result = await fetchApiUsage(JSON.parse(blob))
       if (result === null) {
-        if (isActive) return { plan, windows: [], note: 'session expired' }
+        if (isActive) {
+          // The CLI owns the live file and may have rotated past the stored copy: its token gets the last word
+          // before the sign-in is called dead. Read only; the stored copy is not this poll's to replace.
+          const live = liveBlobPast(blob)
+          const again = live ? await fetchApiUsage(JSON.parse(live)) : null
+          if (again !== null) return { ...again, plan: planFromAuth(live!) ?? plan }
+          return { plan, windows: [], note: 'session expired', expired: true }
+        }
         // A rejected token that has not reached its expiry was revoked, not
         // expired. Refreshing here would present a superseded refresh token,
         // which reads as theft upstream and kills any surviving session too.
         if (msLeft !== null && msLeft > 0)
-          return { plan, windows: [], note: 'login revoked. Add the account again' }
+          return { plan, windows: [], note: 'login revoked. Add the account again', expired: true }
         if (!refresh) return { plan, windows: [], note: 'waiting for the gateway owner to refresh' }
         const updatedBlob = await refresh(blob)
         if (!updatedBlob)
-          return { plan, windows: [], note: 'session expired. Add the account again' }
+          return { plan, windows: [], note: 'session expired. Add the account again', expired: true }
         result = await fetchApiUsage(JSON.parse(updatedBlob))
-        if (result === null) return { plan, windows: [], note: 'session expired' }
+        if (result === null) return { plan, windows: [], note: 'session expired', expired: true, updatedBlob }
         return { ...result, plan: planFromAuth(updatedBlob) ?? plan, updatedBlob }
       }
       return { ...result, plan }

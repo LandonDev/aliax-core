@@ -4,10 +4,11 @@
  *
  * Claude sends `anthropic-ratelimit-unified-*` headers on every response:
  * utilization is a 0..1 fraction (it can pass 1), resets are epoch seconds.
- * Codex has no such headers; its windows arrive as an app-server snapshot.
+ * Codex's windows arrive as an app-server snapshot; its headers are read only
+ * on a 429, to tell a model's own bucket from the account's.
  */
 import type { ServiceId, UsageWindow } from '../shared/types'
-import { windowLabel } from '../adapters/codex'
+import { CODEX_GENERAL, codexBucketLabel, noteCodexBucket, windowLabel } from '../limits/codexBuckets'
 
 /**
  * Model families that carry their own weekly cap in Claude's `limits` array.
@@ -98,7 +99,7 @@ export function parseUnifiedHeaders(headers: HeaderLike, scopedLabel: string | n
   return out
 }
 
-/** The app-server's `account/rateLimits/updated` payload, either key style. */
+/** The app-server's rate-limit payloads, either key style. */
 interface SnapshotWindow {
   usedPercent?: number
   used_percent?: number
@@ -108,32 +109,56 @@ interface SnapshotWindow {
   resets_at?: number | null
 }
 interface Snapshot {
-  rateLimits?: Snapshot
+  /** `account/rateLimits/updated` wraps its one bucket; `account/rateLimits/read` answers the account's own here. */
+  rateLimits?: Snapshot | null
+  /** `account/rateLimits/read` alone: every bucket, keyed by its `limit_id`. */
+  rateLimitsByLimitId?: Record<string, Snapshot | null> | null
+  limitId?: string | null
+  limit_id?: string | null
+  limitName?: string | null
+  limit_name?: string | null
+  normalModelSlug?: string | null
+  normal_model_slug?: string | null
   primary?: SnapshotWindow | null
   secondary?: SnapshotWindow | null
 }
 
+const snapshotId = (b: Snapshot): string => (b.limitId ?? b.limit_id ?? CODEX_GENERAL).toLowerCase()
+
 /**
- * Codex windows from an app-server snapshot, labelled the way the usage poll
- * labels them so the two sources merge into the same rows.
+ * Codex windows from an app-server payload, whole: a rolling update's one
+ * bucket, or a read's every bucket. Only the account's own bucket (`limitId`
+ * `codex`, or none) is its `5h` and `week`, labelled the way the usage poll
+ * labels them so the two sources merge into the same rows. Any other bucket
+ * is a model's own and goes under `<key>:<span>` (limits/codexBuckets.ts): a
+ * 6.3-only snapshot never overwrites the account's bars.
  */
 export function codexSnapshotToWindows(snapshot: unknown): UsageWindow[] {
   if (!snapshot || typeof snapshot !== 'object') return []
   const s = snapshot as Snapshot
-  const inner = s.rateLimits ?? s
+  const byId = s.rateLimitsByLimitId && typeof s.rateLimitsByLimitId === 'object' ? s.rateLimitsByLimitId : null
+  const buckets: Snapshot[] = Object.entries(byId ?? {}).flatMap(([id, b]) => (b && typeof b === 'object' ? [{ ...b, limitId: b.limitId ?? b.limit_id ?? id }] : []))
+  const single = s.rateLimits ?? (byId ? null : s)
+  if (single && !buckets.some((b) => snapshotId(b) === snapshotId(single))) buckets.push(single)
   const windows: UsageWindow[] = []
-  for (const w of [inner.primary, inner.secondary]) {
-    const used = w?.usedPercent ?? w?.used_percent
-    if (!w || typeof used !== 'number') continue
-    const minutes = w.windowDurationMins ?? w.window_minutes ?? undefined
-    const reset = w.resetsAt ?? w.resets_at ?? undefined
-    windows.push({
-      label: windowLabel(minutes),
-      usedPercent: used,
-      periodMs: minutes ? minutes * 60_000 : undefined,
-      // The app-server reports seconds; a millisecond value would already be huge.
-      resetsAt: typeof reset === 'number' ? (reset < 1e12 ? reset * 1000 : reset) : undefined
-    })
+  for (const bucket of buckets) {
+    for (const w of [bucket.primary, bucket.secondary]) {
+      const used = w?.usedPercent ?? w?.used_percent
+      if (!w || typeof used !== 'number') continue
+      const minutes = w.windowDurationMins ?? w.window_minutes ?? undefined
+      const reset = w.resetsAt ?? w.resets_at ?? undefined
+      const span = windowLabel(minutes)
+      const key = noteCodexBucket({ id: bucket.limitId ?? bucket.limit_id, name: bucket.limitName ?? bucket.limit_name, model: bucket.normalModelSlug ?? bucket.normal_model_slug, span })
+      const label = key ? codexBucketLabel(key, span) : span
+      if (windows.some((x) => x.label === label)) continue
+      windows.push({
+        label,
+        usedPercent: used,
+        periodMs: minutes ? minutes * 60_000 : undefined,
+        // The app-server reports seconds; a millisecond value would already be huge.
+        resetsAt: typeof reset === 'number' ? (reset < 1e12 ? reset * 1000 : reset) : undefined
+      })
+    }
   }
   return windows
 }
@@ -208,14 +233,38 @@ interface CodexError {
   resets_in_seconds?: number
 }
 
-function classifyCodex(body: string): Limit {
-  let error: CodexError = {}
+function codexError(body: string): CodexError {
   try {
     const parsed = JSON.parse(body)
-    error = (parsed?.error ?? parsed ?? {}) as CodexError
+    const error = parsed?.error ?? parsed ?? {}
+    return (typeof error === 'object' ? error : { message: String(error) }) as CodexError
   } catch {
-    error = { message: body }
+    return { message: body }
   }
+}
+
+/**
+ * The model bucket a Codex 429 charged, by the rule Codex itself words its
+ * refusal with: `x-codex-active-limit` names the bucket, and the limit is a
+ * model's own only when that bucket carries a display name other than the
+ * account's (`x-<id>-limit-name`). A nameless bucket (`premium`, seen live
+ * beside a spent weekly window) is the account's refusal.
+ */
+function codexActiveBucket(headers: HeaderLike, model: string | null, span: (minutes: number | undefined) => string): string | null {
+  const id = headers.get('x-codex-active-limit')?.trim()
+  if (!id || id.toLowerCase() === CODEX_GENERAL) return null
+  const prefix = `x-${id.toLowerCase().replace(/_/g, '-')}`
+  const name = headers.get(`${prefix}-limit-name`)?.trim()
+  if (!name || name.toLowerCase() === CODEX_GENERAL) return null
+  // The bucket's own headers say which of its windows is spent when the body does not.
+  const spent = (['primary', 'secondary'] as const).find((w) => (num(headers.get(`${prefix}-${w}-used-percent`)) ?? 0) >= 100)
+  const label = span(spent ? num(headers.get(`${prefix}-${spent}-window-minutes`)) : undefined)
+  const key = noteCodexBucket({ id, name, model, span: label })
+  return key ? codexBucketLabel(key, label) : null
+}
+
+function classifyCodex(headers: HeaderLike, body: string, model: string | null): Limit {
+  const error = codexError(body)
   const kind = error.type ?? error.code ?? ''
   const code = error.code ?? error.type ?? ''
   const message = error.message ?? ''
@@ -231,8 +280,10 @@ function classifyCodex(body: string): Limit {
     const which = error.rate_limit_reached_type
     // The window's own length wins: a plan whose primary window is weekly
     // says limit_window_minutes 10080 and no type at all.
-    const minutes = error.limit_window_minutes
-    const weekly = typeof minutes === 'number' && minutes > 0 ? minutes >= 1440 : which === 'secondary' || (!which && /week/i.test(message))
+    const minutes = typeof error.limit_window_minutes === 'number' && error.limit_window_minutes > 0 ? error.limit_window_minutes : undefined
+    const bucket = codexActiveBucket(headers, model, (own) => windowLabel(minutes ?? own))
+    if (bucket) return { window: { model: bucket }, resetsAt, claim: headers.get('x-codex-active-limit') ?? which }
+    const weekly = minutes !== undefined ? minutes >= 1440 : which === 'secondary' || (!which && /week/i.test(message))
     const window: LimitWindow = weekly ? 'weekly' : '5h'
     return { window, resetsAt, claim: which }
   }
@@ -242,13 +293,32 @@ function classifyCodex(body: string): Limit {
   return { window: 'transient', resetsAt }
 }
 
+/** The codes a Codex 400 names when the account may not use the model: its plan lacks it, or the rollout has not reached it. */
+export const CODEX_ENTITLEMENT_CODES = ['model_not_found', 'model_not_in_accessible_catalog'] as const
+
+/**
+ * Entitlement is not quota: the code of a Codex 400 that refuses the model
+ * for this account, or null for any other answer. Nothing is charged for it
+ * and no window is full; the model is simply not this account's to use.
+ * The bare `detail` form is the one openai/codex #67287 shows.
+ */
+export function codexEntitlementCode(status: number, body: string | undefined): string | null {
+  if (status !== 400 || !body) return null
+  const error = codexError(body) as CodexError & { detail?: string }
+  const named = [error.code, error.type].find((c) => typeof c === 'string' && (CODEX_ENTITLEMENT_CODES as readonly string[]).includes(c))
+  if (named) return named
+  const text = `${error.message ?? ''} ${typeof error.detail === 'string' ? error.detail : ''}`
+  if (/model_not_in_accessible_catalog/i.test(text)) return 'model_not_in_accessible_catalog'
+  return /model is not supported when using codex|model_not_found/i.test(text) ? 'model_not_found' : null
+}
+
 /**
  * What a 429 from the provider means for the account that sent the request.
  * `model` is the request's, so a claim on the model's own cap charges that cap.
  */
 export function classify429(service: string, headers: HeaderLike, body: string, model: string | null = null): Limit {
   if (service === 'claude') return classifyClaude(headers, body, model)
-  if (service === 'codex') return classifyCodex(body)
+  if (service === 'codex') return classifyCodex(headers, body, model)
   if (service === 'meta') return classifyMeta(headers)
   return { window: 'transient' }
 }

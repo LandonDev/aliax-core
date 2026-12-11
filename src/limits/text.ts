@@ -16,6 +16,8 @@
  *          API pass-through: 429 {"type":"error","error":{"type":"rate_limit_error",…}}
  *  Codex   "You've hit your usage limit. Upgrade to Pro (…)"
  *          "You've hit your usage limit for the week"
+ *          "You've hit your usage limit for GPT-6.3-Astra. Switch to another
+ *          model now, or try again at 4:10 PM." (a model's own bucket)
  *          "Usage limit reached. You've reached your usage limit. …"
  *          "You're out of credits. Add credits to continue using Codex."
  *          "Quota exceeded. Check your plan and billing details."
@@ -30,6 +32,7 @@
  *          capacity available") pass
  */
 import type { LimitWindow } from '../gateway/limits'
+import { codexBucketKey } from './codexBuckets'
 
 export type TextProvider = 'claude' | 'codex' | 'muse' | 'antigravity'
 
@@ -51,6 +54,9 @@ const CLAUDE: Rule[] = [
 const CODEX: Rule[] = [
   [/usage limit for (?:the )?(week|month)/i, () => 'weekly'],
   [/usage limit for (?:the )?(?:5|five)[- ]?h/i, () => '5h'],
+  // A model's own bucket: Codex names it only when the limit is not the account's ("… for GPT-6.3-Astra. Switch to
+  // another model now"). The key the bucket's labels go by; the text does not say which of its windows.
+  [/usage limit for (.+?)(?:\.(?=\s|$)|[,;!]|$)/im, (m) => ({ model: codexBucketKey(m[1]) })],
   [/usage limit|usage_limit_reached/i, () => '5h'],
   [/out of credits|quota exceeded|quota_exceeded|usage_not_included|insufficient_quota/i, () => 'credits']
 ]

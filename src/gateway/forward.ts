@@ -10,7 +10,7 @@ import { hooks } from '../config'
 import { cachedReport, observeLimit } from '../accounts'
 import { blockedWindow, serviceIdOf, tiersFor } from './failover'
 import { META_ORIGIN, metaKeyOf } from '../adapters/meta'
-import { classify429, type Limit } from './limits'
+import { classify429, codexEntitlementCode, type Limit } from './limits'
 import type { ServiceId, UsageReport } from '../shared/types'
 import { ownsProfile } from '../sync'
 import * as vault from '../vault'
@@ -420,6 +420,13 @@ export interface LimitInfo {
   account: string
   /** Set for a scoped request: the pick is for this thread alone. */
   thread?: string
+  /**
+   * The refusal is a Codex 400 that denies the account the model
+   * (`codexEntitlementCode`), not a limit: nothing was charged and `limit` is
+   * `transient`. The host answers with an account it knows serves the model,
+   * or null to pass the 400 through.
+   */
+  entitlement?: string
 }
 
 export interface RoutedInfo {
@@ -431,7 +438,7 @@ export interface RoutedInfo {
 }
 
 export interface ForwardHooks {
-  /** Every upstream answer, before its body streams back. A 429 carries its body text. */
+  /** Every upstream answer, before its body streams back. A 429 carries its body text, as does a Codex 400. */
   onResponse?: (info: {
     service: string
     path: string
@@ -594,10 +601,29 @@ export async function forward(
 
     // A limit answer is small and worth keeping whole: the hook logs it for the
     // failover fixtures, and the client still gets every byte.
-    rejected = upstreamRes.status === 429 ? await upstreamRes.text().catch(() => '') : undefined
+    // A Codex 400 is as small, and may be the account refused the model (its plan, or a rollout not there yet).
+    const refusal = upstreamRes.status === 429 || (upstreamRes.status === 400 && service === 'codex' && scope?.service !== 'meta')
+    rejected = refusal ? await upstreamRes.text().catch(() => '') : undefined
     on.onResponse?.({ service, path: rest, status: upstreamRes.status, headers: upstreamRes.headers, body: rejected, account, model })
 
     if (rejected === undefined || !serviceId || !on.pickNext || !account) break
+    if (upstreamRes.status === 400) {
+      // Entitlement is not quota: no window is charged and no cooldown starts. The host hears of it and may name an
+      // account it knows serves the model; only an unpinned thread moves there. A pin is his choice of account, and
+      // unscoped traffic follows the global pin, which this never moves.
+      const entitlement = codexEntitlementCode(400, rejected)
+      if (!entitlement || !scope) break
+      tried.push(account)
+      const next = await on
+        .pickNext({ service, serviceId, model, limit: { window: 'transient', claim: entitlement }, entitlement, tried: [...tried], account, thread: scope.thread })
+        .catch(() => null)
+      if (scope.pin || !next || tried.includes(next) || tried.length > MAX_REPLAYS) break
+      if (next === scope.account) routes.delete(scope.thread)
+      else routes.set(scope.thread, next)
+      target = next
+      on.onRouted?.({ service, serviceId, thread: scope.thread, account: next })
+      continue
+    }
     const limit = classify429(scope?.service === 'meta' ? 'meta' : service, upstreamRes.headers, rejected, model)
     if (limit.window === 'transient') break
     source.observeLimit(serviceId, account, limit)
