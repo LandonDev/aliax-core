@@ -1,4 +1,4 @@
-import { fetch } from '../config'
+import { fetch, hooks } from '../config'
 import { createHash } from 'node:crypto'
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -68,6 +68,8 @@ export interface CodexApiUsage {
   additional_rate_limits?: { limit_id?: string | null; metered_feature?: string | null; limit_name?: string | null; normal_model_slug?: string | null; rate_limit?: ApiRateLimit | null }[] | null
   /** Per model: whether a request would be taken now, and when it will be. Not in any Codex schema; read as found live on 2026-12-11. */
   model_usage?: Record<string, { available?: boolean; available_at?: string | null; credits_would_enable?: boolean } | null> | null
+  /** The plan the account is on now (`promax`): the live word, ahead of the id_token's claim. */
+  plan_type?: string | null
   rate_limit_reset_credits?: { available_count?: number } | null
 }
 
@@ -96,20 +98,32 @@ export function codexUsageWindows(data: CodexApiUsage): UsageWindow[] {
   return windows
 }
 
+/** A usage read the provider refused: the sign-in, not the request. `code` is the body's own word for why. */
+interface Refused {
+  refused: true
+  /** `token_expired` when the API says the access token is to be refreshed; null when the body named nothing. */
+  code: string | null
+}
+interface UsageRead {
+  refused?: undefined
+  windows: UsageWindow[]
+  banked?: number
+  /** The plan the answer itself names (`plan_type`), when it does. */
+  planType?: string
+}
+
 /**
- * A 401 → null (the sign-in is refused); so is a 403 the API itself wrote.
- * A 403 from the edge in front of it (a challenge page) says nothing of the
- * sign-in and throws with the other failures. Uses Chromium's stack to pass Cloudflare.
+ * A 401 is a refusal of the sign-in; so is a 403 the API itself wrote. A 403
+ * from the edge in front of it (a challenge page) says nothing of the sign-in
+ * and throws with the other failures. Uses Chromium's stack to pass Cloudflare.
  */
-async function fetchApiUsage(auth: {
-  tokens?: { access_token?: string; account_id?: string }
-}): Promise<{ windows: UsageWindow[]; banked?: number } | null> {
+async function fetchApiUsage(auth: { tokens?: { access_token?: string; account_id?: string } }): Promise<UsageRead | Refused> {
   const { access_token, account_id } = auth.tokens ?? {}
   if (!access_token) throw new Error('no token')
   const headers: Record<string, string> = { Authorization: `Bearer ${access_token}` }
   if (account_id) headers['chatgpt-account-id'] = account_id
   const res = await fetch('https://chatgpt.com/backend-api/codex/usage', { headers })
-  if (res.status === 401 || (res.status === 403 && !edgeRefusal(res))) return null
+  if (res.status === 401 || (res.status === 403 && !edgeRefusal(res))) return { refused: true, code: await refusalCode(res) }
   if (!res.ok) {
     const err = new Error(`${res.status}`) as Error & { retryAfterMs?: number }
     if (res.status === 429) err.retryAfterMs = retryAfterMs(res)
@@ -117,60 +131,160 @@ async function fetchApiUsage(auth: {
   }
   const data = (await res.json()) as CodexApiUsage
   const banked = data.rate_limit_reset_credits?.available_count
-  return { windows: codexUsageWindows(data), banked: typeof banked === 'number' ? banked : undefined }
+  return {
+    windows: codexUsageWindows(data),
+    banked: typeof banked === 'number' ? banked : undefined,
+    ...(typeof data.plan_type === 'string' && data.plan_type ? { planType: data.plan_type } : {})
+  }
 }
+
+/** The error code a refusal's body names (`{"error": {"code": "token_expired"}}`), never the body itself. */
+async function refusalCode(res: Response): Promise<string | null> {
+  try {
+    const body = (await res.json()) as { error?: { code?: unknown } | null; code?: unknown }
+    const code = (body.error && typeof body.error === 'object' ? body.error.code : undefined) ?? body.code
+    return typeof code === 'string' ? code : null
+  } catch {
+    return null
+  }
+}
+
+/** The API's word that the access token is past use and the refresh token is the way on, whatever the token's own expiry says. */
+const TOKEN_EXPIRED = 'token_expired'
 
 /** A 403 the edge answered, not the API: a challenge header, or a page where the API writes JSON. */
 const edgeRefusal = (res: Response): boolean =>
   res.headers.get('cf-mitigated') !== null || /text\/html/i.test(res.headers.get('content-type') ?? '')
 
 /**
- * OpenAI stamps the subscription into every id_token under the
- * `https://api.openai.com/auth` claim: `chatgpt_plan_type` plus
- * `chatgpt_subscription_active_until`, which on an auto-renewing plan is the
- * next billing date. No endpoint call needed — and the claims stay current
- * because every token refresh mints a new id_token (invariant 17 keeps stored
- * blobs rotating). Decode only; an expired token still reads fine.
+ * Every plan type Codex knows (the app-server's `PlanType`, 0.177.1), as he
+ * reads it. A price only where OpenAI publishes one for that very type:
+ * Free, Go $8, Plus $20, and the Pro tiers at $100, $200 and $500. `pro` is
+ * Pro 200 and `promax` Pro 500 (both read live on his account); `prolite` is
+ * taken to be Pro 100 by its place among the three and carries no price
+ * until it is seen. A type not listed reads as its own words.
  */
-const CODEX_PLANS: Record<string, { name: string; monthlyUsd?: number }> = {
+export const CODEX_PLANS: Record<string, { name: string; monthlyUsd?: number }> = {
   free: { name: 'Free', monthlyUsd: 0 },
+  go: { name: 'Go', monthlyUsd: 8 },
   plus: { name: 'Plus', monthlyUsd: 20 },
-  pro: { name: 'Pro', monthlyUsd: 200 },
+  prolite: { name: 'Pro 100' },
+  pro: { name: 'Pro 200', monthlyUsd: 200 },
+  promax: { name: 'Pro 500', monthlyUsd: 500 },
   team: { name: 'Team' },
+  self_serve_business_prolite: { name: 'Business Pro 100' },
+  self_serve_business_usage_based: { name: 'Business, usage based' },
   business: { name: 'Business' },
-  enterprise: { name: 'Enterprise' }
+  ent26: { name: 'Enterprise' },
+  enterprise_cbp_automation: { name: 'Enterprise, automation' },
+  enterprise_cbp_usage_based: { name: 'Enterprise, usage based' },
+  enterprise: { name: 'Enterprise' },
+  edu: { name: 'Edu' },
+  edu_plus: { name: 'Edu Plus' },
+  edu_pro: { name: 'Edu Pro' },
+  sci: { name: 'Science' },
+  sci_plus: { name: 'Science Plus' },
+  finserv: { name: 'Financial Services' },
+  hc_consumption: { name: 'Healthcare, usage based' },
+  law: { name: 'Law' }
 }
 
-function planFromAuth(authJson: string): PlanInfo | undefined {
+/** A plan type as a name and, where published, a price; undefined for none and for Codex's own `unknown`. */
+export function codexPlanOf(type: string | null | undefined): { name: string; monthlyUsd?: number } | undefined {
+  const key = type?.trim().toLowerCase()
+  if (!key || key === 'unknown') return undefined
+  return CODEX_PLANS[key] ?? { name: key.split(/[_\s]+/).map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(' ') }
+}
+
+interface PlanClaims {
+  chatgpt_plan_type?: string
+  chatgpt_subscription_active_until?: string
+  /** When OpenAI last looked the subscription up for this claim: a claim older than its own period's end knows nothing of what came after. */
+  chatgpt_subscription_last_checked?: string
+}
+
+/**
+ * The account's plan. OpenAI stamps the subscription into every id_token
+ * under the `https://api.openai.com/auth` claim: `chatgpt_plan_type`,
+ * `chatgpt_subscription_active_until` (on an auto-renewing plan, the next
+ * billing date) and `chatgpt_subscription_last_checked`. Decode only; an
+ * expired token still reads fine.
+ *
+ * The claim can be stale: a token minted today may carry a period that ended
+ * weeks ago, last checked before it ended. So:
+ *  - `live`, the plan a live read names (the usage answer's `plan_type`, the
+ *    app-server's `planType`), wins over the claim's type. When the two
+ *    differ, the claim's dates are another plan's and are dropped.
+ *  - the plan is `lapsed` only when the claim was checked at or after its
+ *    period's end (`last_checked >= active_until`) and that end is past;
+ *  - a period that ended with no check since is a stale claim: the plan reads
+ *    active with no renewal date.
+ */
+export function planFromAuth(authJson: string, live?: string | null, now = Date.now()): PlanInfo | undefined {
+  let claims: PlanClaims | undefined
   try {
-    const claims = decodeJwtPayload(JSON.parse(authJson).tokens.id_token)
-    const auth = claims['https://api.openai.com/auth'] as
-      | { chatgpt_plan_type?: string; chatgpt_subscription_active_until?: string }
-      | undefined
-    const type = auth?.chatgpt_plan_type
-    if (!type) return undefined
-    const tier = CODEX_PLANS[type] ?? { name: type.charAt(0).toUpperCase() + type.slice(1) }
-    const until = Date.parse(auth?.chatgpt_subscription_active_until ?? '')
-    return {
-      name: tier.name,
-      monthlyUsd: tier.monthlyUsd,
-      renewsAt: Number.isFinite(until) ? until : undefined,
-      anchorDay: Number.isFinite(until) ? new Date(until).getUTCDate() : undefined,
-      status: Number.isFinite(until) && until < Date.now() ? 'lapsed' : 'active'
-    }
+    claims = decodeJwtPayload(JSON.parse(authJson).tokens.id_token)['https://api.openai.com/auth'] as PlanClaims | undefined
   } catch {
-    return undefined
+    // no id_token (an API key, an access-only copy): the live read may still name the plan
+  }
+  const claimed = claims?.chatgpt_plan_type
+  const tier = codexPlanOf(live) ?? codexPlanOf(claimed)
+  if (!tier) return undefined
+  const plain: PlanInfo = { name: tier.name, monthlyUsd: tier.monthlyUsd, status: 'active' }
+  if (codexPlanOf(live) && live!.trim().toLowerCase() !== claimed?.trim().toLowerCase()) return plain
+  const until = Date.parse(claims?.chatgpt_subscription_active_until ?? '')
+  if (!Number.isFinite(until)) return plain
+  if (until >= now) return { ...plain, renewsAt: until, anchorDay: new Date(until).getUTCDate() }
+  const checked = Date.parse(claims?.chatgpt_subscription_last_checked ?? '')
+  // Past its end and checked since: it ended. Past its end and not checked since: nobody looked, so nothing is known to have ended.
+  return Number.isFinite(checked) && checked >= until ? { ...plain, renewsAt: until, anchorDay: new Date(until).getUTCDate(), status: 'lapsed' } : plain
+}
+
+const accessTokenOf = (text: string): unknown => (JSON.parse(text) as { tokens?: { access_token?: unknown } }).tokens?.access_token
+
+/** The live auth.json when it is this account's and holds an access token none of `tried` did; null otherwise. */
+function liveBlobPast(blob: string, tried: readonly unknown[] = []): string | null {
+  try {
+    const live = readFileSync(authPath(), 'utf8')
+    const token = accessTokenOf(live)
+    return identity(live).accountId === identity(blob).accountId && typeof token === 'string' && token !== accessTokenOf(blob) && !tried.includes(token) ? live : null
+  } catch {
+    return null
   }
 }
 
-/** The live auth.json when it is this account's and holds another access token than `blob`; null otherwise. */
-function liveBlobPast(blob: string): string | null {
+/**
+ * The least time between two renewals of one account's refused sign-in: the
+ * host's CLI asked to renew the live one (`Hooks.renewLive`), or a stored
+ * copy's own refresh on the API's `token_expired`. A renewal that did not
+ * help is not asked again every poll; the account reads expired meanwhile.
+ */
+export const RENEW_FLOOR_MS = 10 * 60_000
+const renewedAt = new Map<string, number>()
+const renewing = new Map<string, Promise<unknown>>()
+
+/** One renewal in flight per account (a second caller joins it), and `RENEW_FLOOR_MS` between two; null inside the floor. */
+function renewOnce<T>(key: string, work: () => Promise<T>): Promise<T | null> {
+  const running = renewing.get(key)
+  if (running) return running as Promise<T | null>
+  if (Date.now() - (renewedAt.get(key) ?? -Infinity) < RENEW_FLOOR_MS) return Promise.resolve(null)
+  renewedAt.set(key, Date.now())
+  const p = work().finally(() => renewing.delete(key))
+  renewing.set(key, p)
+  return p
+}
+
+/** Test seam: forget every renewal's time. */
+export function forgetCodexRenewals(): void {
+  renewedAt.clear()
+  renewing.clear()
+}
+
+const accountKey = (blob: string): string => {
   try {
-    const live = readFileSync(authPath(), 'utf8')
-    const token = (text: string): unknown => (JSON.parse(text) as { tokens?: { access_token?: unknown } }).tokens?.access_token
-    return identity(live).accountId === identity(blob).accountId && typeof token(live) === 'string' && token(live) !== token(blob) ? live : null
+    return identity(blob).accountId
   } catch {
-    return null
+    return ''
   }
 }
 
@@ -266,6 +380,37 @@ function latestSessionFor(cwd: string): string | null {
     }
   }
   return null
+}
+
+/**
+ * The active account's usage read was refused. The CLI owns that sign-in's
+ * rotation, so nothing here presents its refresh token. In order:
+ *  1. the live auth.json may already be past the stored copy: its token is tried;
+ *  2. else the host is asked to have its Codex CLI renew (`Hooks.renewLive`:
+ *     no model request), once in flight per account and once per
+ *     `RENEW_FLOOR_MS`, and the renewed live token is tried.
+ * Only when both fail is the sign-in expired. A read that worked on the live
+ * token says so (`liveChanged`), and the stored copy follows through the
+ * guarded recapture, never through this poll's own save.
+ */
+async function activeRefused(blob: string, plan: PlanInfo | undefined, read: (result: UsageRead, from: string) => UsageResult): Promise<UsageResult> {
+  const tried: unknown[] = []
+  const tryLive = async (): Promise<UsageResult | null> => {
+    const live = liveBlobPast(blob, tried)
+    if (!live) return null
+    tried.push(accessTokenOf(live))
+    const again = await fetchApiUsage(JSON.parse(live))
+    return again.refused ? null : { ...read(again, live), liveChanged: true }
+  }
+  const first = await tryLive()
+  if (first) return first
+  const renew = hooks().renewLive
+  if (renew) {
+    const renewed = await renewOnce(`live:${accountKey(blob)}`, () => renew('codex').catch(() => false))
+    const second = renewed ? await tryLive() : null
+    if (second) return second
+  }
+  return { plan, windows: [], note: 'session expired', expired: true }
 }
 
 export const codex: Adapter = {
@@ -365,6 +510,8 @@ export const codex: Adapter = {
     // Resolved up front and attached to every return: the plan lives in the
     // stored token itself, so it should show even when the usage call fails.
     const plan = planFromAuth(blob)
+    // A read that answered: its own plan_type wins over the id_token's claim.
+    const read = (result: UsageRead, from: string): UsageResult => ({ windows: result.windows, banked: result.banked, plan: planFromAuth(from, result.planType) ?? plan })
     try {
       const msLeft = accessMsLeft(blob)
 
@@ -378,35 +525,28 @@ export const codex: Adapter = {
         const updatedBlob = await refresh(blob)
         if (updatedBlob) {
           const early = await fetchApiUsage(JSON.parse(updatedBlob))
-          if (early !== null)
-            return { ...early, plan: planFromAuth(updatedBlob) ?? plan, updatedBlob }
+          if (!early.refused) return { ...read(early, updatedBlob), updatedBlob }
         }
       }
 
-      let result = await fetchApiUsage(JSON.parse(blob))
-      if (result === null) {
-        if (isActive) {
-          // The CLI owns the live file and may have rotated past the stored copy: its token gets the last word
-          // before the sign-in is called dead. Read only; the stored copy is not this poll's to replace.
-          const live = liveBlobPast(blob)
-          const again = live ? await fetchApiUsage(JSON.parse(live)) : null
-          if (again !== null) return { ...again, plan: planFromAuth(live!) ?? plan }
-          return { plan, windows: [], note: 'session expired', expired: true }
-        }
-        // A rejected token that has not reached its expiry was revoked, not
-        // expired. Refreshing here would present a superseded refresh token,
-        // which reads as theft upstream and kills any surviving session too.
-        if (msLeft !== null && msLeft > 0)
-          return { plan, windows: [], note: 'login revoked. Add the account again', expired: true }
-        if (!refresh) return { plan, windows: [], note: 'waiting for the gateway owner to refresh' }
-        const updatedBlob = await refresh(blob)
-        if (!updatedBlob)
-          return { plan, windows: [], note: 'session expired. Add the account again', expired: true }
-        result = await fetchApiUsage(JSON.parse(updatedBlob))
-        if (result === null) return { plan, windows: [], note: 'session expired', expired: true, updatedBlob }
-        return { ...result, plan: planFromAuth(updatedBlob) ?? plan, updatedBlob }
-      }
-      return { ...result, plan }
+      const result = await fetchApiUsage(JSON.parse(blob))
+      if (!result.refused) return read(result, blob)
+      if (isActive) return await activeRefused(blob, plan, read)
+      // A rejected token that has not reached its expiry was revoked, not
+      // expired: refreshing there would present a refresh token the provider
+      // may have superseded, which reads as theft upstream and kills any
+      // surviving session too. Unless the API itself says the token expired
+      // and is to be refreshed (`token_expired`, as after a change of plan):
+      // then the stored refresh token is the way on, once per floor.
+      const told = result.code === TOKEN_EXPIRED
+      if (msLeft !== null && msLeft > 0 && !told) return { plan, windows: [], note: 'login revoked. Add the account again', expired: true }
+      if (!refresh) return { plan, windows: [], note: 'waiting for the gateway owner to refresh' }
+      const early = msLeft !== null && msLeft > 0
+      const updatedBlob = early ? await renewOnce(`stored:${accountKey(blob)}`, () => refresh(blob)) : await refresh(blob)
+      if (!updatedBlob) return { plan, windows: [], note: 'session expired. Add the account again', expired: true }
+      const again = await fetchApiUsage(JSON.parse(updatedBlob))
+      if (again.refused) return { plan, windows: [], note: 'session expired', expired: true, updatedBlob }
+      return { ...read(again, updatedBlob), updatedBlob }
     } catch (e) {
       const message = (e as Error).message
       if (message === '429') {

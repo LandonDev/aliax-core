@@ -14,6 +14,7 @@ import { enabledTargets } from './settings'
 import { refreshFor } from './refresh'
 import { accessExpiry, hasRefresh, ownsProfile } from './sync'
 import { META_KEY_RE, metaAccountId, metaBlob, probeKey } from './adapters/meta'
+import { codexPlanOf } from './adapters/codex'
 import { museConfigDir } from './adapters/muse'
 import { ADDON_SERVICE, addonGrantOf } from './adapters/addon'
 import * as vault from './vault'
@@ -732,6 +733,10 @@ async function pollProfile(a: Adapter, p: { name: string }, active: string | nul
     // Never backwards: the gateway may have rotated the token since this poll
     // read its copy, and a poll's snapshot must not undo that.
     if (result.updatedBlob) saveSecretUnlessOlder(a, p.name, result.updatedBlob)
+    // The read answered on the CLI's live credentials (it rotated, or renewed on the host's ask): the stored copy
+    // follows now, by the same guarded capture a rewrite of the live file gets, so the gateway's next request
+    // carries the token that works.
+    if (result.liveChanged) await recaptureLive(a).catch(() => {})
 
     // The sign-in is dead: keep the last good windows, flag it so the row
     // offers a same-email re-login, and clear any stale rate-limit line.
@@ -864,6 +869,25 @@ function persistObserved(): void {
   observedPersistTimer = null
   observedPersistAt = Date.now()
   persistCache()
+}
+
+/**
+ * A live read named the account's Codex plan (the app-server's `planType` on
+ * a rate-limit payload): it wins over the id_token's claim, which can be
+ * weeks stale. The report's plan takes the name and price; dates and a
+ * "lapsed" that belonged to the claim's own type go, since they are another
+ * plan's. Nothing moves while the name already matches.
+ */
+export function observeCodexPlan(name: string, planType: string | null | undefined): UsageReport | null {
+  const tier = codexPlanOf(planType)
+  if (!tier) return null
+  const key = `codex:${name}`
+  const cached = cache().get(key)
+  if (!cached || cached.report.plan?.name === tier.name) return null
+  const report: UsageReport = { ...cached.report, plan: { name: tier.name, monthlyUsd: tier.monthlyUsd, status: 'active' } }
+  cache().set(key, { ...cached, report })
+  persistCache()
+  return report
 }
 
 /**

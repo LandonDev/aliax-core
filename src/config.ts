@@ -79,6 +79,17 @@ export interface Hooks {
    * unreachable. Never called for an account this environment owns.
    */
   askOwner?: (serviceId: ServiceId, name: string, owner: string) => Promise<string | null>
+  /**
+   * The provider refused the active account's sign-in (a 401 on its usage
+   * read) and the live credentials hold nothing newer. The CLI owns that
+   * grant's rotation, so the core never presents its refresh token: the host
+   * asks its own CLI to renew (Codex: `account/read {refreshToken: true}`
+   * over an app-server, no model request) and answers whether it did. The
+   * core then reads the live credentials again. Asked at most once at a time
+   * and once per floor for an account (adapters/codex.ts `RENEW_FLOOR_MS`).
+   * Absent, such an account reads expired until its CLI next runs a turn.
+   */
+  renewLive?: (serviceId: ServiceId) => Promise<boolean>
 }
 
 /** `owner` runs the gateway and refreshes stored tokens; `standby` only reads. */

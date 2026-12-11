@@ -119,11 +119,29 @@ interface Snapshot {
   limit_name?: string | null
   normalModelSlug?: string | null
   normal_model_slug?: string | null
+  planType?: string | null
+  plan_type?: string | null
   primary?: SnapshotWindow | null
   secondary?: SnapshotWindow | null
 }
 
 const snapshotId = (b: Snapshot): string => (b.limitId ?? b.limit_id ?? CODEX_GENERAL).toLowerCase()
+
+/**
+ * The plan an app-server rate-limit payload names (`planType` on the account's
+ * own bucket; a model's bucket and a sparse update may carry none): the live
+ * word on the account's plan. Null when it names none, or Codex's `unknown`.
+ */
+export function codexSnapshotPlan(snapshot: unknown): string | null {
+  if (!snapshot || typeof snapshot !== 'object') return null
+  const s = snapshot as Snapshot
+  const buckets = [s.rateLimits, s.rateLimitsByLimitId?.[CODEX_GENERAL], s.rateLimits || s.rateLimitsByLimitId ? null : s]
+  for (const b of buckets) {
+    const type = b?.planType ?? b?.plan_type
+    if (typeof type === 'string' && type && type !== 'unknown' && snapshotId(b!) === CODEX_GENERAL) return type
+  }
+  return null
+}
 
 /**
  * Codex windows from an app-server payload, whole: a rolling update's one

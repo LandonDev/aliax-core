@@ -37,6 +37,12 @@ export interface UsageResult {
   retryAfterMs?: number
   /** The sign-in is dead and no refresh can revive it — the account must sign in again. */
   expired?: boolean
+  /**
+   * The read answered on the CLI's own live credentials, not the stored copy
+   * (the active account, after the CLI rotated or renewed): the caller
+   * recaptures the live sign-in into the profile, under its usual guards.
+   */
+  liveChanged?: boolean
 }
 
 /** Parse a Retry-After header (delta-seconds or HTTP date) into ms from now. */
