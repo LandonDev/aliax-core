@@ -1,3 +1,6 @@
+import { spawn } from 'node:child_process'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -74,5 +77,43 @@ describe('marker: two copies of one app', () => {
     marker.release('aliax')
     expect(marker.readMarker()).toMatchObject({ owner: 'aliax', port: 5000, pid: process.ppid })
     rmSync(marker.MARKER_PATH, { force: true })
+  })
+})
+
+describe('marker: the pid went to another program', () => {
+  it.skipIf(process.platform === 'win32')('is stale, is not handed back, and a claim from after the start is live', () => {
+    const other = spawn('sleep', ['30'], { stdio: 'ignore' })
+    try {
+      const old = { port: 5000, pid: other.pid!, url: 'http://127.0.0.1:5000', owner: 'temp-code' as const }
+      writeFileSync(marker.MARKER_PATH, JSON.stringify({ ...old, claimedAt: Date.now() - 60_000 }))
+      expect(marker.pidAlive(other.pid!)).toBe(true)
+      expect(marker.isLive(marker.readMarker())).toBe(false)
+      expect(marker.claim('temp-code', 6000).previous).toBeUndefined()
+      // Kept as the one before, it is judged by its own claim on the way back.
+      const mine = { port: 6000, pid: process.pid, url: 'x', owner: 'temp-code', claimedAt: Date.now() }
+      writeFileSync(marker.MARKER_PATH, JSON.stringify({ ...mine, previous: { ...old, claimedAt: Date.now() - 60_000 } }))
+      marker.release('temp-code')
+      expect(marker.readMarker()).toBeNull()
+      expect(marker.isLive({ ...old, claimedAt: Date.now() + 1_000 })).toBe(true)
+      // From before the machine was up.
+      expect(marker.isLive({ ...old, claimedAt: 1 })).toBe(false)
+    } finally {
+      other.kill()
+    }
+  })
+
+  it('the port says whose it is', async () => {
+    let pid = 42
+    const server = createServer((_req, res) => void res.end(JSON.stringify({ ok: true, pid })))
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+    const { port } = server.address() as AddressInfo
+    expect(await marker.gatewayAnswers({ port, pid: 42 })).toBe('answers')
+    pid = 43
+    expect(await marker.gatewayAnswers({ port, pid: 42 })).toBe('refused')
+    server.removeAllListeners('request').on('request', () => {})
+    expect(await marker.gatewayAnswers({ port, pid: 42 }, 100)).toBe('unknown')
+    server.closeAllConnections()
+    await new Promise((r) => server.close(r))
+    expect(await marker.gatewayAnswers({ port, pid: 42 })).toBe('refused')
   })
 })
